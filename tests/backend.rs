@@ -498,3 +498,46 @@ fn background_requests_yield_to_foreground() {
         assert!(fg <= 1, "{order:?}");
     });
 }
+
+#[test]
+fn mock_and_cli_folder_create() {
+    run(async {
+        let b = Backend::new(true, "unused");
+        let (items, folders) = b.vault_contents("shr_1111").await.unwrap();
+        assert_eq!(folders.len(), 1);
+        assert_eq!(folders[0].name, "Cards");
+        assert!(
+            items
+                .iter()
+                .any(|i| i.title == "Demo Card" && i.folder_id == "fld_9")
+        );
+        let nested = b
+            .create_folder("shr_1111", "Travel", Some("fld_9"))
+            .await
+            .unwrap();
+        assert_eq!(nested.parent_id, "fld_9");
+        assert!(
+            b.create_folder("shr_1111", "X", Some("missing"))
+                .await
+                .is_err()
+        );
+
+        let mut cli = fake_cli();
+        assert_eq!(
+            cli.create_folder("shr_1111", "Banking", None).await,
+            Err(backend::ERR_EDITING_DISABLED)
+        );
+        cli.set_real_edits(true);
+        let f = cli
+            .create_folder("shr_1111", "Banking", None)
+            .await
+            .unwrap();
+        assert_eq!(f.id, "fld_new");
+        assert_eq!(f.name, "Banking");
+        assert!(
+            cli.create_folder("shr_1111", "Banking", Some("-sneaky"))
+                .await
+                .is_err()
+        );
+    });
+}

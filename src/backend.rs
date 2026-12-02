@@ -3,7 +3,8 @@ use crate::{
     commands,
     generator::{self, PassphraseOptions},
     model::{
-        self, Attachment, Detail, Field, Invite, Item, ItemDraft, Kind, LoginDraft, Member, Vault,
+        self, Attachment, Detail, Field, Folder, Invite, Item, ItemDraft, Kind, LoginDraft, Member,
+        Vault,
     },
 };
 use futures_util::lock::Mutex;
@@ -44,6 +45,7 @@ struct MockState {
     vaults: Option<Vec<Vault>>,
     members: HashMap<String, Vec<Member>>,
     invites: Option<Vec<Invite>>,
+    folders: HashMap<String, Vec<Folder>>,
 }
 pub const ERR_SECRET_ARGV: &str = "Changing hidden values is not supported here: pass-cli only accepts new values on the command line. Use another Proton Pass client.";
 fn validate_email(email: &str) -> Result<(), &'static str> {
@@ -362,6 +364,7 @@ impl Backend {
                 title: title.into(),
                 kind: "login".into(),
                 state: "trashed".into(),
+                folder_id: String::new(),
             };
             let draft = LoginDraft {
                 title: title.into(),
@@ -374,6 +377,31 @@ impl Backend {
                 secrets: HashMap::new(),
             });
         }
+        if let Some(e) = a.iter_mut().find(|e| e.item.id == "itm_02") {
+            e.item.folder_id = "fld_9".into();
+        }
+        Ok(a)
+    }
+    fn mock_folders(share: &str) -> Vec<Folder> {
+        if share == "shr_1111" {
+            vec![Folder {
+                id: "fld_9".into(),
+                name: "Cards".into(),
+                share_id: share.into(),
+                parent_id: String::new(),
+            }]
+        } else {
+            Vec::new()
+        }
+    }
+    fn mock_items(&self, share: &str) -> Result<Vec<Item>, &'static str> {
+        let mut a = self.with_mock(share, |e, _| {
+            e.iter()
+                .filter(|e| e.item.state == "active")
+                .map(|e| e.item.clone())
+                .collect::<Vec<_>>()
+        })?;
+        a.sort_by_key(|i| i.title.to_lowercase());
         Ok(a)
     }
     fn with_mock<T>(
@@ -385,24 +413,112 @@ impl Backend {
         let st = &mut *st;
         if !st.shares.contains_key(share) {
             st.shares.insert(share.into(), Self::seed(share)?);
+            st.folders
+                .entry(share.into())
+                .or_insert_with(|| Self::mock_folders(share));
         }
         Ok(f(st.shares.get_mut(share).unwrap(), &mut st.next_id))
     }
     pub async fn items(&self, share: &str) -> Result<Vec<Item>, &'static str> {
         if self.mock {
-            let mut a = self.with_mock(share, |e, _| {
-                e.iter()
-                    .filter(|e| e.item.state == "active")
-                    .map(|e| e.item.clone())
-                    .collect::<Vec<_>>()
-            })?;
-            a.sort_by_key(|i| i.title.to_lowercase());
-            return Ok(a);
+            return self.mock_items(share);
         }
-        Ok(model::items(&self.run(commands::items(share)).await?)?
+        Ok(self.vault_contents(share).await?.0)
+    }
+    /// Active items and folders of a vault. Folders come from `item list`
+    /// when present, otherwise from a follow-up `folder list`. A failed
+    /// folder list does not fail the item load.
+    pub async fn vault_contents(
+        &self,
+        share: &str,
+    ) -> Result<(Vec<Item>, Vec<Folder>), &'static str> {
+        if self.mock {
+            let items = self.mock_items(share)?;
+            let folders = self
+                .state
+                .borrow()
+                .folders
+                .get(share)
+                .cloned()
+                .unwrap_or_default();
+            return Ok((items, folders));
+        }
+        let out = self.run(commands::items(share)).await?;
+        let (items, folders) = model::items_and_folders(&out)?;
+        let items = items
             .into_iter()
             .filter(|i| i.state == "active" || i.state.is_empty())
-            .collect())
+            .collect();
+        if !folders.is_empty() {
+            return Ok((items, folders));
+        }
+        match self.run(commands::folders(share)).await {
+            Ok(out) => Ok((items, model::folders(&out).unwrap_or_default())),
+            Err(_) => Ok((items, Vec::new())),
+        }
+    }
+    pub async fn folders(&self, share: &str) -> Result<Vec<Folder>, &'static str> {
+        Ok(self.vault_contents(share).await?.1)
+    }
+    /// Create a folder in a vault. Real accounts require
+    /// `PPG_ENABLE_REAL_EDITS=1`. The name is not secret.
+    pub async fn create_folder(
+        &self,
+        share: &str,
+        name: &str,
+        parent_id: Option<&str>,
+    ) -> Result<Folder, &'static str> {
+        let name = validate_name(name)?.to_owned();
+        let parent = parent_id
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+            .map(str::to_owned);
+        if self.mock {
+            self.with_mock(share, |_, _| ())?;
+            let mut st = self.state.borrow_mut();
+            if let Some(p) = &parent {
+                if !st
+                    .folders
+                    .get(share)
+                    .is_some_and(|list| list.iter().any(|f| f.id == *p))
+                {
+                    return Err("That parent folder was not found");
+                }
+            }
+            st.next_id += 1;
+            let folder = Folder {
+                id: format!("fld_demo_{}", st.next_id),
+                name,
+                share_id: share.into(),
+                parent_id: parent.unwrap_or_default(),
+            };
+            st.folders
+                .entry(share.into())
+                .or_default()
+                .push(folder.clone());
+            return Ok(folder);
+        }
+        self.require_edits()?;
+        if let Some(p) = &parent {
+            // IDs are not secret; reject odd values so they cannot be used
+            // to smuggle arguments.
+            if p.starts_with('-') || p.chars().any(|c| c.is_whitespace() || c.is_control()) {
+                return Err("That parent folder was not found");
+            }
+        }
+        let out = self
+            .run(commands::folder_create(share, &name, parent.as_deref()))
+            .await?;
+        let id = out.trim();
+        if id.is_empty() || id.contains(char::is_whitespace) {
+            return Err("pass-cli did not report a folder ID");
+        }
+        Ok(Folder {
+            id: id.to_owned(),
+            name,
+            share_id: share.into(),
+            parent_id: parent.unwrap_or_default(),
+        })
     }
     pub async fn detail(&self, i: &Item) -> Result<Detail, &'static str> {
         self.detail_priority(i, false).await
@@ -647,6 +763,7 @@ impl Backend {
                 },
                 kind: "alias".into(),
                 state: "active".into(),
+                folder_id: String::new(),
             },
             alias,
         ))
@@ -669,6 +786,7 @@ impl Backend {
                     title,
                     kind: draft.kind.clone(),
                     state: "active".into(),
+                    folder_id: String::new(),
                 };
                 let mut detail = mock_detail(&item, draft);
                 detail.alias = alias;
@@ -733,6 +851,7 @@ impl Backend {
                     title: alias,
                     kind: "alias".into(),
                     state: "active".into(),
+                    folder_id: String::new(),
                 });
             }
             "sshkey" => {
@@ -764,6 +883,7 @@ impl Backend {
             title,
             kind: draft.kind.clone(),
             state: "active".into(),
+            folder_id: String::new(),
         })
     }
     /// Update an item. Real accounts: only non-secret fields, via argv.

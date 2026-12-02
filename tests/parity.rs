@@ -419,3 +419,28 @@ fn generator_and_search_preferences_round_trip() {
     assert!(p.serialize().contains("generator-mode=random"));
     assert!(!Prefs::default().deep_search);
 }
+
+#[test]
+fn folder_commands() {
+    assert_eq!(
+        commands::folders("S"),
+        ["folder", "list", "--share-id", "S", "--output", "json"]
+    );
+    assert_eq!(
+        commands::folder_create("S", "Banking", None),
+        ["folder", "create", "--share-id", "S", "--name", "Banking"]
+    );
+    assert_eq!(
+        commands::folder_create("S", "Cards", Some("fld_9")),
+        [
+            "folder",
+            "create",
+            "--share-id",
+            "S",
+            "--name",
+            "Cards",
+            "--parent-id",
+            "fld_9"
+        ]
+    );
+}

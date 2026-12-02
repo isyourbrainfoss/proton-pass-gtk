@@ -476,27 +476,6 @@ impl Window {
 
     // ---------- Create / edit any item type ----------
 
-    /// The + menu: generator and alias first (both work without
-    /// real-account editing), then the item types when editing is enabled.
-    pub(super) fn new_item_menu(editable: bool) -> gio::Menu {
-        let m = gio::Menu::new();
-        let quick = gio::Menu::new();
-        quick.append(Some("Generate Password"), Some("win.generator"));
-        quick.append(Some("Hide-my-email Alias"), Some("win.new-alias"));
-        m.append_section(None, &quick);
-        if editable {
-            let types = gio::Menu::new();
-            for k in model::CREATABLE.iter().filter(|k| **k != "alias") {
-                types.append(
-                    Some(model::kind_label(k)),
-                    Some(&format!("win.new-item::{k}")),
-                );
-            }
-            m.append_section(None, &types);
-        }
-        m
-    }
-
     pub(super) fn item_editor(self: &Rc<Self>, kind: &str, existing: Option<Detail>) {
         if !self.backend.can_edit() {
             return self.notify(backend::ERR_EDITING_DISABLED);

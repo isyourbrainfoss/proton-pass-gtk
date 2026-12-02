@@ -264,6 +264,17 @@ pub fn export_archive(output: &str, attachments: bool) -> Vec<String> {
     }
     a
 }
+pub fn folders(share: &str) -> Vec<String> {
+    args(&["folder", "list", "--share-id", share, "--output", "json"])
+}
+/// Name is not secret; it travels on the command line like vault names.
+pub fn folder_create(share: &str, name: &str, parent: Option<&str>) -> Vec<String> {
+    let mut a = args(&["folder", "create", "--share-id", share, "--name", name]);
+    if let Some(p) = parent.filter(|p| !p.is_empty()) {
+        a.extend(args(&["--parent-id", p]));
+    }
+    a
+}
 /// Official passphrase generator (works offline, no session needed).
 pub fn generate_passphrase(
     words: u32,

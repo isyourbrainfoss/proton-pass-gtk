@@ -37,6 +37,17 @@ pub struct Item {
     pub title: String,
     pub kind: String,
     pub state: String,
+    /// Empty when the item is at the vault root.
+    pub folder_id: String,
+}
+/// A folder inside a vault. Names are not secret.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Folder {
+    pub id: String,
+    pub name: String,
+    pub share_id: String,
+    /// Empty when the folder sits at the vault root.
+    pub parent_id: String,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -136,20 +147,136 @@ fn summary(v: &Value) -> Item {
         title: nonempty(text(&v["title"]), "Untitled"),
         kind: normalize(&text(&v["item_type"])),
         state: text(&v["state"]).to_lowercase(),
+        folder_id: text(&v["folder_id"]),
     }
 }
 pub fn items(s: &str) -> Result<Vec<Item>> {
+    Ok(items_and_folders(s)?.0)
+}
+/// Items and any folders included in `item list --output json`.
+/// The `folders` key is optional: some pass-cli builds omit it.
+pub fn items_and_folders(s: &str) -> Result<(Vec<Item>, Vec<Folder>)> {
     let v = json(s)?;
     let a = v
         .get("items")
         .unwrap_or(&v)
         .as_array()
         .ok_or("Missing items array")?;
-    Ok(a.iter()
+    let items = a
+        .iter()
         .filter(|v| v["id"].as_str().is_some_and(|s| !s.is_empty()))
         .map(summary)
-        .collect())
+        .collect();
+    let folders = v
+        .get("folders")
+        .map(folder_list)
+        .transpose()?
+        .unwrap_or_default();
+    Ok((items, folders))
 }
+fn folder_name(v: &Value) -> String {
+    let direct = text(&v["folder_name"]);
+    if !direct.is_empty() {
+        return direct;
+    }
+    let nested = text(&v["content"]["name"]);
+    if !nested.is_empty() {
+        return nested;
+    }
+    text(&v["name"])
+}
+fn folder_id(v: &Value) -> String {
+    let id = text(&v["folder_id"]);
+    if !id.is_empty() {
+        return id;
+    }
+    text(&v["id"])
+}
+fn folder_parent(v: &Value) -> String {
+    let p = text(&v["parent_id"]);
+    if !p.is_empty() {
+        return p;
+    }
+    text(&v["parent_folder_id"])
+}
+fn parse_folder(v: &Value, share: &str) -> Option<Folder> {
+    let id = folder_id(v);
+    if id.is_empty() {
+        return None;
+    }
+    let share_id = {
+        let s = text(&v["share_id"]);
+        if s.is_empty() { share.to_owned() } else { s }
+    };
+    Some(Folder {
+        id,
+        name: nonempty(folder_name(v), "Untitled folder"),
+        share_id,
+        parent_id: folder_parent(v),
+    })
+}
+fn folder_list(v: &Value) -> Result<Vec<Folder>> {
+    let a = v.as_array().ok_or("Missing folders array")?;
+    Ok(a.iter().filter_map(|f| parse_folder(f, "")).collect())
+}
+/// `folder list --output json`: a top-level array of folders, each with `id`
+/// and `content.name` (or the flatter `folder_id` / `folder_name` used in
+/// `item list`).
+pub fn folders(s: &str) -> Result<Vec<Folder>> {
+    let v = json(s)?;
+    if let Some(a) = v.get("folders") {
+        return folder_list(a);
+    }
+    folder_list(&v)
+}
+/// Depth in the folder tree (0 at the vault root). Cycles are treated as root.
+pub fn folder_depth(folders: &[Folder], id: &str) -> usize {
+    let mut depth = 0;
+    let mut cur = id;
+    let mut seen = 0u32;
+    loop {
+        let Some(f) = folders.iter().find(|f| f.id == cur) else {
+            return depth;
+        };
+        if f.parent_id.is_empty() {
+            return depth;
+        }
+        seen += 1;
+        if seen > folders.len() as u32 {
+            return depth;
+        }
+        cur = f.parent_id.as_str();
+        depth += 1;
+    }
+}
+/// Roots first, then each parent's children, all alphabetically.
+pub fn sort_folders(folders: &mut [Folder]) {
+    folders.sort_by(|a, b| {
+        a.name
+            .to_lowercase()
+            .cmp(&b.name.to_lowercase())
+            .then(a.id.cmp(&b.id))
+    });
+    let ids: Vec<String> = folders.iter().map(|f| f.id.clone()).collect();
+    let mut out = Vec::with_capacity(folders.len());
+    fn walk(folders: &[Folder], ids: &[String], parent: &str, out: &mut Vec<Folder>) {
+        for (i, f) in folders.iter().enumerate() {
+            if f.parent_id == parent && (parent.is_empty() || ids.iter().any(|id| id == parent)) {
+                out.push(f.clone());
+                walk(folders, ids, &ids[i], out);
+            }
+        }
+    }
+    walk(folders, &ids, "", &mut out);
+    // Folders whose parent is missing stay at the end, already sorted.
+    for f in folders.iter() {
+        if !out.iter().any(|o| o.id == f.id) {
+            out.push(f.clone());
+        }
+    }
+    folders.clone_from_slice(&out);
+}
+
 fn untag(v: &Value) -> Result<(&str, &Value)> {
     if let Some(s) = v.as_str() {
         return Ok((s, &Value::Null));

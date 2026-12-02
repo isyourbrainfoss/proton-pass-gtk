@@ -2,12 +2,13 @@
 mod alias;
 #[cfg(test)]
 mod bench;
+mod create;
 mod parity;
 use adw::prelude::*;
 use gtk::{gdk, gio, glib, pango};
 use proton_pass_gtk::{
     backend::{self, Backend},
-    model::{self, Attachment, Detail, Field, Item, Kind, Vault},
+    model::{self, Attachment, Detail, Field, Folder, Item, Kind, Vault},
     prefs::{self, ColorScheme, Prefs},
 };
 use std::{
@@ -57,6 +58,7 @@ pub struct Window {
     cancel_button: gtk::Button,
     extra_switch: adw::SwitchRow,
     new_button: gtk::MenuButton,
+    create_stack: gtk::Stack,
     item_menu: gtk::MenuButton,
     edit_button: gtk::Button,
     items: RefCell<Vec<Item>>,
@@ -74,6 +76,9 @@ pub struct Window {
     /// Dialogs that may show item data; force-closed on lock/sign-out.
     dialogs: RefCell<Vec<adw::Dialog>>,
     vaults: RefCell<Vec<Vault>>,
+    folders: RefCell<Vec<Folder>>,
+    /// Selected folder in the current vault, if any.
+    folder: RefCell<Option<Folder>>,
     /// `share/item` → (search text, row subtitle). Never contains hidden values.
     index: RefCell<HashMap<String, (String, String)>>,
     /// Session-only generator history; zeroized on lock, sign-out and exit.
@@ -136,6 +141,7 @@ fn entry_row(title: &str, text: &str) -> adw::EntryRow {
 }
 impl Window {
     pub fn new(app: &adw::Application) -> Rc<Self> {
+        create::load_css();
         let backend = Backend::default();
         let prefs_path = prefs::default_path();
         let prefs = Prefs::load(&prefs_path);
@@ -206,13 +212,19 @@ impl Window {
         ib.append(&search);
         ib.append(&item_stack);
         let (items, items_header) = toolbar(&ib, "Items");
+        let new_icon = gtk::Image::from_icon_name("list-add-symbolic");
+        let new_label = gtk::Label::new(Some("Create item"));
+        let new_inner = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        new_inner.set_halign(gtk::Align::Center);
+        new_inner.append(&new_icon);
+        new_inner.append(&new_label);
         let new_button = gtk::MenuButton::builder()
-            .icon_name("list-add-symbolic")
-            .tooltip_text("New item, alias or password")
-            .menu_model(&Self::new_item_menu(backend.can_edit()))
-            .visible(backend.can_edit())
+            .child(&new_inner)
+            .tooltip_text("Create item (Ctrl+N: new login)")
             .build();
-        new_button.update_property(&[gtk::accessible::Property::Label("New item")]);
+        new_button.add_css_class("suggested-action");
+        new_button.add_css_class("pill");
+        new_button.update_property(&[gtk::accessible::Property::Label("Create item")]);
         items_header.pack_start(&new_button);
         let generator_button =
             icon_button("dialog-password-symbolic", "Password Generator (Ctrl+G)");
@@ -267,8 +279,9 @@ impl Window {
             adw::Breakpoint::new(adw::BreakpointCondition::parse("max-width: 600sp").unwrap());
         narrow.add_setter(&outer, "collapsed", Some(&true.to_value()));
         narrow.add_setter(&inner, "collapsed", Some(&true.to_value()));
-        // Phone header space is tight: the generator stays first in the + menu.
+        // Phone header: icon-only Create item; the generator stays in the menu.
         narrow.add_setter(&generator_button, "visible", Some(&false.to_value()));
+        narrow.add_setter(&new_label, "visible", Some(&false.to_value()));
         win.add_breakpoint(narrow);
 
         // Sign-in page
@@ -419,6 +432,7 @@ impl Window {
             cancel_button,
             extra_switch,
             new_button,
+            create_stack: gtk::Stack::new(),
             item_menu,
             edit_button,
             items: RefCell::new(vec![]),
@@ -434,9 +448,12 @@ impl Window {
             locked: Cell::new(false),
             dialogs: RefCell::new(vec![]),
             vaults: RefCell::new(vec![]),
+            folders: RefCell::new(vec![]),
+            folder: RefCell::new(None),
             index: RefCell::new(HashMap::new()),
             gen_history: RefCell::new(vec![]),
         });
+        s.attach_create_menu();
         s.actions(app);
         s.setup_item_list();
         s.connections();
@@ -538,6 +555,7 @@ impl Window {
             ("new-login", editable && has_vault),
             ("new-item", editable && has_vault),
             ("new-alias", has_vault),
+            ("new-folder", has_vault),
             ("share-item", current.is_some()),
             ("move-item", editable && current.is_some()),
             ("vault-share", has_vault),
@@ -569,6 +587,8 @@ impl Window {
         self.details.borrow_mut().clear();
         self.gen_history.borrow_mut().clear();
         self.vaults.borrow_mut().clear();
+        self.folders.borrow_mut().clear();
+        self.folder.borrow_mut().take();
         self.search.set_text("");
         self.query.borrow_mut().clear();
         Self::clear_list(&self.vault_list);
@@ -718,17 +738,16 @@ impl Window {
         let s = self.clone();
         let started = std::time::Instant::now();
         glib::spawn_future_local(async move {
-            match s.backend.items(&v.share_id).await {
-                Ok(items) if s.epoch.get() == epoch => {
-                    let objects: Vec<glib::BoxedAnyObject> = items
-                        .iter()
-                        .cloned()
-                        .map(glib::BoxedAnyObject::new)
-                        .collect();
+            match s.backend.vault_contents(&v.share_id).await {
+                Ok((items, folders)) if s.epoch.get() == epoch => {
                     *s.items.borrow_mut() = items;
+                    *s.folders.borrow_mut() = folders;
+                    if reopen.is_none() {
+                        s.folder.borrow_mut().take();
+                    }
                     *s.query.borrow_mut() = s.search.text().to_lowercase();
-                    s.item_store.splice(0, 0, &objects);
-                    s.update_empty_state();
+                    s.fill_item_store();
+                    s.rebuild_vault_sidebar();
                     s.timing("items shown", started);
                     s.build_index(epoch);
                     let reopen = reopen.and_then(|want| {
@@ -773,11 +792,15 @@ impl Window {
             && self.query.borrow().is_empty()
         {
             (
-                "This vault is empty",
-                if self.backend.can_edit() {
-                    "Use + to add an item"
+                if self.folder.borrow().is_some() {
+                    "This folder is empty"
                 } else {
-                    "Use + to create a hide-my-email alias"
+                    "This vault is empty"
+                },
+                if self.backend.can_edit() {
+                    "Use Create item to add an item or folder"
+                } else {
+                    "Use Create item for a hide-my-email alias or a password"
                 },
             )
         } else {
@@ -793,6 +816,89 @@ impl Window {
         self.item_empty.set_title(title);
         self.item_empty.set_description(Some(description));
         self.item_stack.set_visible_child_name("empty");
+    }
+    fn fill_item_store(&self) {
+        let folder = self.folder.borrow().as_ref().map(|f| f.id.clone());
+        let objects: Vec<glib::BoxedAnyObject> = self
+            .items
+            .borrow()
+            .iter()
+            .filter(|i| folder.as_ref().is_none_or(|f| i.folder_id == *f))
+            .cloned()
+            .map(glib::BoxedAnyObject::new)
+            .collect();
+        self.item_store.remove_all();
+        if !objects.is_empty() {
+            self.item_store.splice(0, 0, &objects);
+        }
+        self.update_empty_state();
+    }
+    fn select_folder(self: &Rc<Self>, folder: Option<Folder>) {
+        *self.folder.borrow_mut() = folder.clone();
+        self.empty_detail();
+        self.search.set_text("");
+        self.query.borrow_mut().clear();
+        self.fill_item_store();
+        if let Some(f) = &folder {
+            self.item_page.set_title(&f.name);
+        } else if let Some(v) = self.vault.borrow().as_ref() {
+            self.item_page.set_title(&v.name);
+        }
+        self.rebuild_vault_sidebar();
+    }
+    fn rebuild_vault_sidebar(self: &Rc<Self>) {
+        let vaults = self.vaults.borrow().clone();
+        let current = self.vault.borrow().clone();
+        let selected_folder = self.folder.borrow().clone();
+        let mut folders = self.folders.borrow().clone();
+        model::sort_folders(&mut folders);
+        Self::clear_list(&self.vault_list);
+        for v in &vaults {
+            let r = row(&v.name, "Vault");
+            r.add_prefix(&gtk::Image::from_icon_name("folder-symbolic"));
+            r.set_activatable(true);
+            r.set_widget_name(&format!("vault:{}", v.share_id));
+            self.vault_list.append(&r);
+            let is_current = current.as_ref().is_some_and(|c| c.share_id == v.share_id);
+            if is_current && selected_folder.is_none() {
+                self.vault_list.select_row(Some(&r));
+            }
+            let s = Rc::downgrade(self);
+            let v = v.clone();
+            r.connect_activated(move |_| {
+                let Some(s) = s.upgrade() else { return };
+                let same = s
+                    .vault
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|c| c.share_id == v.share_id)
+                    && s.folder.borrow().is_none();
+                if !same {
+                    s.load_items(v.clone(), true, None);
+                }
+            });
+            if is_current {
+                for f in &folders {
+                    let r = row(&f.name, "Folder");
+                    r.add_prefix(&gtk::Image::from_icon_name("folder-symbolic"));
+                    r.set_activatable(true);
+                    r.add_css_class("ppg-folder-row");
+                    r.set_margin_start(12 + 12 * model::folder_depth(&folders, &f.id) as i32);
+                    r.set_widget_name(&format!("folder:{}", f.id));
+                    self.vault_list.append(&r);
+                    if selected_folder.as_ref().is_some_and(|c| c.id == f.id) {
+                        self.vault_list.select_row(Some(&r));
+                    }
+                    let s = Rc::downgrade(self);
+                    let f = f.clone();
+                    r.connect_activated(move |_| {
+                        if let Some(s) = s.upgrade() {
+                            s.select_folder(Some(f.clone()));
+                        }
+                    });
+                }
+            }
+        }
     }
     /// Items currently shown in the list (after search).
     #[cfg(test)]
@@ -1540,6 +1646,7 @@ impl Window {
             ("logout", vec![]),
             ("generator", vec!["<Control>g"]),
             ("new-alias", vec!["<Control><Shift>a"]),
+            ("new-folder", vec![]),
             ("trash-view", vec![]),
             ("vault-new", vec![]),
             ("vault-rename", vec![]),
@@ -1572,6 +1679,7 @@ impl Window {
                         }
                         "generator" => s.generator_dialog(None),
                         "new-alias" => s.alias_dialog(),
+                        "new-folder" => s.folder_dialog(),
                         "trash-view" => s.trash_dialog(),
                         "vault-new" => s.vault_name_dialog(None),
                         "vault-rename" => {
@@ -1942,7 +2050,12 @@ impl Window {
                             | "detail-wifi"
                             | "detail-alias"
                             | "detail-card"
-                    ) || (w > 860 && !state.starts_with("search") && state != "home");
+                    ) || (w > 860
+                        && !state.starts_with("search")
+                        && !state.starts_with("create-menu")
+                        && state != "home"
+                        && state != "folders"
+                        && state != "folder-new");
                     if open {
                         if let Some(i) = s.find_item(|i| i.title == target) {
                             s.open(i);
@@ -1977,6 +2090,34 @@ impl Window {
                     "new-identity" => ss.item_editor("identity", None),
                     "new-card" => ss.item_editor("creditcard", None),
                     "new-alias" => ss.alias_dialog(),
+                    "create-menu" => {
+                        ss.outer.set_show_content(true);
+                        ss.inner.set_show_content(false);
+                        ss.show_create_menu_capture(false);
+                    }
+                    "create-menu-other" => {
+                        ss.outer.set_show_content(true);
+                        ss.inner.set_show_content(false);
+                        ss.show_create_menu_capture(true);
+                    }
+                    "folder-new" => {
+                        ss.outer.set_show_content(true);
+                        ss.folder_dialog();
+                    }
+                    "folders" => {
+                        if let Some(f) = ss
+                            .folders
+                            .borrow()
+                            .iter()
+                            .find(|f| f.name == "Cards")
+                            .cloned()
+                        {
+                            ss.select_folder(Some(f));
+                        }
+                        if w <= 600 {
+                            ss.outer.set_show_content(false);
+                        }
+                    }
                     "new-wifi" => ss.item_editor("wifi", None),
                     "new-sshkey" => ss.item_editor("sshkey", None),
                     "generator" => ss.generator_dialog(None),
@@ -2038,6 +2179,7 @@ impl Window {
         }
         let s = self.clone();
         glib::timeout_add_local_once(Duration::from_millis(300), move || {
+            let path = std::env::var("PPG_CAPTURE").unwrap();
             let paint = gtk::WidgetPaintable::new(Some(&s.win));
             let snapshot = gtk::Snapshot::new();
             paint.snapshot(&snapshot, s.win.width() as f64, s.win.height() as f64);
@@ -2052,8 +2194,7 @@ impl Window {
                 content.height() as f32,
             );
             let texture = s.win.renderer().unwrap().render_texture(&node, Some(&rect));
-            let path = std::env::var("PPG_CAPTURE").unwrap();
-            texture.save_to_png(path).expect("Save screenshot");
+            texture.save_to_png(&path).expect("Save screenshot");
             s.close_dialogs();
             s.win.close();
         });
@@ -2300,6 +2441,47 @@ mod tests {
             s.members_dialog(None);
             s.invites_dialog();
             wait(200).await;
+
+            // Create item menu: official order; Other holds Wi-Fi and SSH key.
+            s.popup_create_menu(false);
+            wait(100).await;
+            assert_eq!(
+                s.create_menu_labels(),
+                [
+                    "Login", "Alias", "Card", "Note", "Identity", "Other", "Password", "Folder"
+                ]
+            );
+            s.popup_create_menu(true);
+            wait(100).await;
+            assert_eq!(s.create_menu_labels(), ["Custom item", "Wi-Fi", "SSH key"]);
+            s.new_button.popdown();
+
+            // Folders appear in the vault sidebar; selecting one filters items.
+            assert!(s.folders.borrow().iter().any(|f| f.name == "Cards"));
+            let cards = s
+                .folders
+                .borrow()
+                .iter()
+                .find(|f| f.name == "Cards")
+                .cloned()
+                .unwrap();
+            s.select_folder(Some(cards));
+            wait(50).await;
+            assert_eq!(s.shown_items().len(), 1);
+            assert_eq!(s.shown_items()[0].title, "Demo Card");
+            let share = s.vault.borrow().as_ref().unwrap().share_id.clone();
+            let created = s
+                .backend
+                .create_folder(&share, "Travel", None)
+                .await
+                .unwrap();
+            s.folders.borrow_mut().push(created.clone());
+            s.select_folder(Some(created));
+            assert!(s.shown_items().is_empty());
+            s.select_folder(None);
+            wait(50).await;
+            assert!(s.shown_items().len() > 1);
+
             // Lock wipes the index and generator history.
             s.lock();
             assert!(s.index.borrow().is_empty());

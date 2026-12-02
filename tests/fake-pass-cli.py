@@ -33,6 +33,12 @@ elif args[:2] == ["item", "untrash"]:
 elif args[:2] == ["vault", "create"]:
     assert args[2:] == ["--name", "Demo vault"], args
     print("shr_new")
+elif args[:2] == ["folder", "list"]:
+    print((fixtures / "folder_list.json").read_text())
+elif args[:2] == ["folder", "create"]:
+    assert "--name" in args and args[args.index("--name")+1] == "Banking", args
+    assert "--share-id" in args and args[args.index("--share-id")+1] == "shr_1111", args
+    print("fld_new")
 elif args[:3] == ["item", "alias", "create"]:
     assert args[3:7] == ["--share-id", "shr_1111", "--prefix", "shop"], args
     print(json.dumps({"id": "itm_alias", "alias": "shop.fake@passinbox.invalid"}))

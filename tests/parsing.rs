@@ -434,3 +434,30 @@ fn prefs_roundtrip_and_clamping() {
     assert_eq!(Prefs::load(&dir.join("missing.ini")), Prefs::default());
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn folders_from_item_list() {
+    let (items, folders) = model::items_and_folders(&fixture("item_list")).unwrap();
+    assert_eq!(items[1].folder_id, "fld_9");
+    assert!(items[0].folder_id.is_empty());
+    assert_eq!(folders.len(), 1);
+    assert_eq!(folders[0].id, "fld_9");
+    assert_eq!(folders[0].name, "Cards");
+    assert!(folders[0].parent_id.is_empty());
+}
+#[test]
+fn folders_from_folder_list() {
+    let folders = model::folders(&fixture("folder_list")).unwrap();
+    assert_eq!(folders.len(), 2);
+    assert_eq!(folders[0].name, "Cards");
+    assert_eq!(folders[1].name, "Travel");
+    assert_eq!(folders[1].parent_id, "fld_9");
+    assert_eq!(model::folder_depth(&folders, "fld_10"), 1);
+    assert_eq!(model::folder_depth(&folders, "fld_9"), 0);
+    let mut sorted = folders.clone();
+    model::sort_folders(&mut sorted);
+    assert_eq!(
+        sorted.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(),
+        ["Cards", "Travel"]
+    );
+}
