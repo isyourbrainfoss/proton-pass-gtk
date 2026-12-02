@@ -19,13 +19,16 @@
 .ppg-type-badge {
   min-width: 28px;
   min-height: 28px;
+  padding: 0;
+  margin: 0;
   border-radius: 999px;
   color: white;
-  padding: 6px;
 }
 
 .ppg-type-badge image {
   color: white;
+  padding: 0;
+  margin: 0;
 }
 
 .ppg-type-login { background-color: @purple_3; }

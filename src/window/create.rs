@@ -53,7 +53,7 @@ pub(super) const CREATE_MENU: &[CreateEntry] = &[
     CreateEntry {
         id: "other",
         label: "Other",
-        icon: "applications-utilities-symbolic",
+        icon: "preferences-system-symbolic",
         css: "ppg-type-other",
         kind: None,
     },
@@ -99,17 +99,25 @@ pub(super) const OTHER_MENU: &[CreateEntry] = &[
     },
 ];
 
-pub(super) fn type_badge(icon: &str, css: &str) -> gtk::Box {
-    let badge = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+pub(super) fn type_badge(icon: &str, css: &str) -> gtk::Overlay {
+    // Fixed square, no padding: the 16px glyph is centered in the 28px circle.
+    // (CSS padding plus GtkBox start-packing previously sat icons up and left.)
+    let badge = gtk::Overlay::new();
     badge.set_halign(gtk::Align::Center);
     badge.set_valign(gtk::Align::Center);
     badge.set_hexpand(false);
     badge.set_vexpand(false);
+    badge.set_size_request(28, 28);
+    badge.set_overflow(gtk::Overflow::Hidden);
     badge.add_css_class("ppg-type-badge");
     badge.add_css_class(css);
     let image = gtk::Image::from_icon_name(icon);
     image.set_pixel_size(16);
-    badge.append(&image);
+    image.set_halign(gtk::Align::Center);
+    image.set_valign(gtk::Align::Center);
+    image.set_hexpand(false);
+    image.set_vexpand(false);
+    badge.add_overlay(&image);
     badge
 }
 
