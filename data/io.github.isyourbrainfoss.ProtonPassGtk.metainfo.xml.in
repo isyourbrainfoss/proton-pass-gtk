@@ -51,6 +51,9 @@
     </screenshot>
   </screenshots>
   <releases>
+    <release version="0.2.2" date="2026-12-02">
+      <description><p>The developer name in software centres is isyourbrainfoss.</p></description>
+    </release>
     <release version="0.2.1" date="2026-11-16">
       <description><p>Software centres now list the app as adaptive and usable on phones.</p></description>
     </release>
