@@ -278,6 +278,41 @@ fn members_and_invites_parse() {
         model::created_alias(r#"{"id":"itm_x","alias":"a.b@passinbox.invalid"}"#).unwrap(),
         ("itm_x".to_string(), "a.b@passinbox.invalid".to_string())
     );
+    // Lenient: other key names, nested item, or human output.
+    assert_eq!(
+        model::created_alias(
+            r#"{"item":{"item_id":"itm_y","alias_email":"c.d@passmail.invalid"}}"#
+        )
+        .unwrap(),
+        ("itm_y".to_string(), "c.d@passmail.invalid".to_string())
+    );
+    assert_eq!(
+        model::created_alias("Alias created: shop.x1y2@passinbox.invalid\n").unwrap(),
+        (String::new(), "shop.x1y2@passinbox.invalid".to_string())
+    );
+    assert!(model::created_alias(r#"{"ok":true}"#).is_err());
+    assert!(model::created_alias("done").is_err());
+}
+#[test]
+fn alias_prefix_rules() {
+    assert_eq!(model::alias_prefix("  Shop.News ").unwrap(), "shop.news");
+    assert_eq!(model::alias_prefix("a_b-c9").unwrap(), "a_b-c9");
+    let long = "a".repeat(model::ALIAS_PREFIX_MAX + 1);
+    for bad in [
+        "",
+        " ",
+        "-x",
+        "_x",
+        ".x",
+        "x.",
+        "a..b",
+        "a b",
+        "æøå",
+        "a@b",
+        long.as_str(),
+    ] {
+        assert!(model::alias_prefix(bad).is_err(), "{bad}");
+    }
 }
 #[test]
 fn new_commands_carry_no_secret_values() {

@@ -76,6 +76,11 @@ pub struct Backend {
     binary: String,
     signed_in: Rc<Cell<bool>>,
     queue: Rc<Mutex<()>>,
+    /// Foreground (user-initiated) calls waiting for the queue. Background
+    /// work such as the search index yields to them.
+    foreground: Rc<Cell<u32>>,
+    /// `PPG_DEBUG_TIMING=1`: log each pass-cli command name and duration.
+    timing: bool,
     mock_needs_extra: bool,
     real_edits: bool,
     state: Rc<RefCell<MockState>>,
@@ -144,6 +149,34 @@ pub fn secret_pipe_launcher(secret: &str) -> Result<gio::SubprocessLauncher, &'s
     );
     Ok(l)
 }
+/// `PPG_DEBUG_TIMING=1` enables timing logs on stderr. They contain only
+/// fixed command names and durations, never IDs, arguments or output.
+pub fn debug_timing() -> bool {
+    std::env::var("PPG_DEBUG_TIMING").as_deref() == Ok("1")
+}
+/// Command name for timing logs: the leading subcommand words only.
+fn command_name(args: &[String]) -> String {
+    args.iter()
+        .take(3)
+        .take_while(|a| !a.starts_with('-'))
+        .filter(|a| a.chars().all(|c| c.is_ascii_lowercase() || c == '-'))
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+/// Decrements the foreground counter even if the waiting future is dropped.
+struct ForegroundTicket(Rc<Cell<u32>>);
+impl ForegroundTicket {
+    fn new(c: &Rc<Cell<u32>>) -> Self {
+        c.set(c.get() + 1);
+        Self(c.clone())
+    }
+}
+impl Drop for ForegroundTicket {
+    fn drop(&mut self) {
+        self.0.set(self.0.get().saturating_sub(1));
+    }
+}
 fn fake_code(field: &Field, now: i64) -> String {
     // Clearly fake: derived from the time step and field name, not a seed.
     let salt: i64 = field.key.bytes().map(i64::from).sum();
@@ -160,6 +193,8 @@ impl Backend {
             binary: binary.into(),
             signed_in: Rc::new(Cell::new(true)),
             queue: Rc::new(Mutex::new(())),
+            foreground: Rc::new(Cell::new(0)),
+            timing: debug_timing(),
             mock_needs_extra: false,
             real_edits: false,
             state: Rc::new(RefCell::new(MockState::default())),
@@ -187,8 +222,49 @@ impl Backend {
         args: Vec<String>,
         stdin: Option<Zeroizing<String>>,
     ) -> Result<Zeroizing<String>, &'static str> {
-        let _guard = self.queue.lock().await;
-        let p = spawn(&self.binary, &args)?;
+        self.run_priority(args, stdin, false).await
+    }
+    /// pass-cli is serialized. Foreground calls jump ahead of background
+    /// ones, so opening an item never waits behind the search index.
+    async fn run_priority(
+        &self,
+        args: Vec<String>,
+        stdin: Option<Zeroizing<String>>,
+        background: bool,
+    ) -> Result<Zeroizing<String>, &'static str> {
+        let _guard = if background {
+            loop {
+                while self.foreground.get() > 0 {
+                    glib::timeout_future(std::time::Duration::from_millis(10)).await;
+                }
+                let g = self.queue.lock().await;
+                if self.foreground.get() == 0 {
+                    break g;
+                }
+            }
+        } else {
+            let _ticket = ForegroundTicket::new(&self.foreground);
+            self.queue.lock().await
+        };
+        let started = std::time::Instant::now();
+        let result = self.run_locked(&args, stdin).await;
+        if self.timing {
+            eprintln!(
+                "ppg-timing: pass-cli {}{}: {} ms{}",
+                command_name(&args),
+                if background { " (background)" } else { "" },
+                started.elapsed().as_millis(),
+                if result.is_ok() { "" } else { " (failed)" }
+            );
+        }
+        result
+    }
+    async fn run_locked(
+        &self,
+        args: &[String],
+        stdin: Option<Zeroizing<String>>,
+    ) -> Result<Zeroizing<String>, &'static str> {
+        let p = spawn(&self.binary, args)?;
         let result = futures_util::future::select(
             Box::pin(p.communicate_utf8_future(stdin.as_ref().map(|s| s.as_str().into()))),
             Box::pin(glib::timeout_future_seconds(45)),
@@ -224,6 +300,9 @@ impl Backend {
     }
     pub async fn vaults(&self) -> Result<Vec<Vault>, &'static str> {
         if self.mock {
+            if !self.signed_in.get() {
+                return Err("Not signed in");
+            }
             let mut st = self.state.borrow_mut();
             if st.vaults.is_none() {
                 st.vaults = Some(model::vaults(include_str!(
@@ -326,6 +405,13 @@ impl Backend {
             .collect())
     }
     pub async fn detail(&self, i: &Item) -> Result<Detail, &'static str> {
+        self.detail_priority(i, false).await
+    }
+    /// Like [`Self::detail`], but yields to any user-initiated request.
+    pub async fn detail_background(&self, i: &Item) -> Result<Detail, &'static str> {
+        self.detail_priority(i, true).await
+    }
+    async fn detail_priority(&self, i: &Item, background: bool) -> Result<Detail, &'static str> {
         if self.mock {
             let found = self.with_mock(&i.share_id, |e, _| {
                 e.iter()
@@ -353,7 +439,11 @@ impl Backend {
             d.item = i.clone();
             return Ok(d);
         }
-        model::detail(&self.run(commands::view(&i.share_id, &i.id)).await?)
+        model::detail(
+            &self
+                .run_priority(commands::view(&i.share_id, &i.id), None, background)
+                .await?,
+        )
     }
     pub async fn secret(&self, i: &Item, field: &Field) -> Result<Zeroizing<String>, &'static str> {
         let totp = field.kind == Kind::Totp;
@@ -522,6 +612,44 @@ impl Backend {
         } else {
             Err(ERR_EDITING_DISABLED)
         }
+    }
+    /// Ask Proton for a new hide-my-email alias (`prefix.suffix@domain`).
+    /// Allowed on real accounts even without `PPG_ENABLE_REAL_EDITS`: it only
+    /// adds an item and passes nothing secret. Returns the new item and its
+    /// address; the address is empty if pass-cli succeeded but printed an
+    /// unexpected format (the caller then reloads the list).
+    pub async fn create_alias(
+        &self,
+        share: &str,
+        prefix: &str,
+    ) -> Result<(Item, String), &'static str> {
+        let prefix = model::alias_prefix(prefix)?;
+        if self.mock {
+            let draft = ItemDraft {
+                kind: "alias".into(),
+                extra: prefix,
+                ..Default::default()
+            };
+            let item = self.create_item(share, &draft).await?;
+            let alias = item.title.clone();
+            return Ok((item, alias));
+        }
+        let out = self.run(commands::create_alias(share, &prefix)).await?;
+        let (id, alias) = model::created_alias(&out).unwrap_or_default();
+        Ok((
+            Item {
+                id,
+                share_id: share.into(),
+                title: if alias.is_empty() {
+                    prefix
+                } else {
+                    alias.clone()
+                },
+                kind: "alias".into(),
+                state: "active".into(),
+            },
+            alias,
+        ))
     }
     /// Create an item of any supported type. Secrets travel on stdin only.
     pub async fn create_item(&self, share: &str, draft: &ItemDraft) -> Result<Item, &'static str> {

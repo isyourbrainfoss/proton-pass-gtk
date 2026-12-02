@@ -268,6 +268,13 @@ fn parity_commands_against_fake_cli() {
             (a.id.as_str(), a.title.as_str()),
             ("itm_alias", "shop.fake@passinbox.invalid")
         );
+        // Dedicated alias creation also works without real edits enabled.
+        b.set_real_edits(false);
+        let (a, address) = b.create_alias("shr_1111", " Shop ").await.unwrap();
+        assert_eq!(a.id, "itm_alias");
+        assert_eq!(address, "shop.fake@passinbox.invalid");
+        assert!(b.create_alias("shr_1111", "-bad").await.is_err());
+        b.set_real_edits(true);
         assert_eq!(
             b.passphrase(&PassphraseOptions::default())
                 .await
@@ -458,5 +465,36 @@ fn mock_parity_flows() {
                 .iter()
                 .any(|x| x.name == "Demo family vault")
         );
+    });
+}
+#[test]
+fn background_requests_yield_to_foreground() {
+    run(async {
+        let b = fake_cli();
+        let vaults = b.vaults().await.unwrap();
+        let items = b.items(&vaults[0].share_id).await.unwrap();
+        let order = Rc::new(RefCell::new(vec![]));
+        let mut tasks = vec![];
+        // Queue several background loads, then one foreground load.
+        for n in 0..4 {
+            let (b, i, o) = (b.clone(), items[0].clone(), order.clone());
+            tasks.push(glib::spawn_future_local(async move {
+                b.detail_background(&i).await.unwrap();
+                o.borrow_mut().push(format!("bg{n}"));
+            }));
+        }
+        glib::timeout_future(std::time::Duration::from_millis(5)).await;
+        let (bb, i, o) = (b.clone(), items[0].clone(), order.clone());
+        tasks.push(glib::spawn_future_local(async move {
+            bb.detail(&i).await.unwrap();
+            o.borrow_mut().push("fg".into());
+        }));
+        for t in tasks {
+            t.await.unwrap();
+        }
+        let order = order.borrow();
+        let fg = order.iter().position(|x| x == "fg").unwrap();
+        // At most the one background call already running finishes first.
+        assert!(fg <= 1, "{order:?}");
     });
 }

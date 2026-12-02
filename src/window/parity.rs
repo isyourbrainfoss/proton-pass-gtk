@@ -476,14 +476,23 @@ impl Window {
 
     // ---------- Create / edit any item type ----------
 
-    pub(super) fn new_item_menu() -> gio::Menu {
+    /// The + menu: generator and alias first (both work without
+    /// real-account editing), then the item types when editing is enabled.
+    pub(super) fn new_item_menu(editable: bool) -> gio::Menu {
         let m = gio::Menu::new();
-        for kind in model::CREATABLE {
-            let label = match kind {
-                "alias" => "Hide-my-email Alias",
-                k => model::kind_label(k),
-            };
-            m.append(Some(label), Some(&format!("win.new-item::{kind}")));
+        let quick = gio::Menu::new();
+        quick.append(Some("Generate Password"), Some("win.generator"));
+        quick.append(Some("Hide-my-email Alias"), Some("win.new-alias"));
+        m.append_section(None, &quick);
+        if editable {
+            let types = gio::Menu::new();
+            for k in model::CREATABLE.iter().filter(|k| **k != "alias") {
+                types.append(
+                    Some(model::kind_label(k)),
+                    Some(&format!("win.new-item::{k}")),
+                );
+            }
+            m.append_section(None, &types);
         }
         m
     }
@@ -739,10 +748,16 @@ impl Window {
     // ---------- Search index ----------
 
     pub(super) fn index_detail(&self, d: &Detail) {
-        self.index.borrow_mut().insert(
-            index_key(&d.item),
-            (model::search_text(d), model::subtitle_of(d)),
-        );
+        let key = index_key(&d.item);
+        let subtitle = model::subtitle_of(d);
+        if !subtitle.is_empty() {
+            if let Some(l) = self.bound_subtitles.borrow().get(&key) {
+                l.set_label(&subtitle);
+            }
+        }
+        self.index
+            .borrow_mut()
+            .insert(key, (model::search_text(d), subtitle));
     }
     /// Load item details one at a time (never `--show-secrets`) to search
     /// usernames, websites, notes and aliases. Hidden values are discarded
@@ -762,11 +777,13 @@ impl Window {
                 if s.index.borrow().contains_key(&index_key(&i)) {
                     continue;
                 }
-                if let Ok(d) = s.backend.detail(&i).await {
+                // Yields to anything the user does (open, copy, search…).
+                if let Ok(d) = s.backend.detail_background(&i).await {
                     if s.epoch.get() != epoch {
                         return;
                     }
                     s.index_detail(&d);
+                    s.details.borrow_mut().insert(index_key(&i), d);
                     since_refresh += 1;
                 }
                 if since_refresh >= 25 {
@@ -779,11 +796,20 @@ impl Window {
             }
         });
     }
+    /// New index entries can only add matches; subtitles update in place.
     fn refilter_keep_selection(self: &Rc<Self>) {
-        let selected = self.item_list.selected_row().map(|r| r.index());
-        self.filter();
-        if let Some(r) = selected.and_then(|i| self.item_list.row_at_index(i)) {
-            self.item_list.select_row(Some(&r));
+        if self.query.borrow().trim().is_empty() {
+            return;
+        }
+        let selected = self
+            .item_selection
+            .selected_item()
+            .and_downcast::<glib::BoxedAnyObject>()
+            .map(|o| o.borrow::<Item>().clone());
+        self.item_filter.changed(gtk::FilterChange::LessStrict);
+        self.update_empty_state();
+        if let Some(i) = selected {
+            self.select_in_list(&i);
         }
     }
 

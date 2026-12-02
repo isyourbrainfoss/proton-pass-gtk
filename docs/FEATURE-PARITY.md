@@ -80,7 +80,7 @@ Legend:
 | Wi-Fi | ✅ | ✅ template (`ssid` required) | ✅ view/create/edit | mock-done |
 | Custom item | ✅ | ✅ template with sections + extra fields | ◐ view any sections; create/edit offers one text and one hidden field | later: dynamic field list |
 | Extra/custom fields on any item | ✅ | ✅ template `extra_fields`, `update --field-type` | ◐ shown and copyable, not editable | later |
-| Hide-my-email alias: create | ✅ (Free: 10, paid: unlimited) | ✅ `item alias create --prefix --output json` | ✅ New → Hide-my-email Alias | mock-done. pass-cli picks the suffix and mailbox. |
+| Hide-my-email alias: create | ✅ (Free: 10, paid: unlimited; the CLI itself needs Pass Plus or higher) | ✅ `item alias create --share-id S --prefix P --output json` (2.7.0 and 2.8.0) | ✅ + → Hide-my-email Alias, Ctrl+Shift+A, and a button on the empty details page. Enabled on real accounts even without `PPG_ENABLE_REAL_EDITS` (it only adds an item and sends no secret). | mock-done; real output format unverified, parsed leniently. pass-cli picks the suffix, domain and mailbox; there is no option to choose them. |
 | Alias: view address | ✅ | ✅ `alias_email` in `item view` | ✅ | done |
 | Alias: enable/disable, mailboxes, custom domains, catch-all, contacts, send from alias, stats | 💎 (mostly) | ✗ | ✗ | blocked (SimpleLogin/alias API is not in pass-cli) |
 | Move item to another vault | ✅ | ✅ `item move --from-share-id --item-id --to-share-id` | ✅ item menu | mock-done |
@@ -93,7 +93,7 @@ Legend:
 | Attachments: upload/delete | 💎 | ✗ | ✗ | blocked |
 | Passkeys stored in logins | ✅ | ◐ inside `item view` JSON (`passkeys[]`) | ✅ read-only list (site, user, created date); key material is dropped when parsing | done (display). Signing in with them is out of scope (see below). |
 | TOTP / 2FA codes | 💎 | ✅ `item totp`, `totp generate` | ✅ live countdown, any period | done |
-| Password generator | ✅ | ✅ `password generate random|passphrase --output json` (works offline, no session) | ✅ Ctrl+G, main menu, and “Generate” on password fields | done. Random passwords use the kernel CSPRNG inside the app (no subprocess, uniform rejection sampling). Passphrases use pass-cli's official word list; the demo uses a fake list. |
+| Password generator | ✅ | ✅ `password generate random|passphrase --output json` (works offline, no session) | ✅ Ctrl+G, + menu (first entry), key button in the item list header (desktop), “Generate Password” on the empty details page, main menu, and “Generate” on password fields | done. Random passwords use the kernel CSPRNG inside the app (no subprocess, uniform rejection sampling). Passphrases use pass-cli's official word list; the demo uses a fake list. |
 | Generator history | ✅ | ✗ | ◐ last 5, in memory only, masked, wiped on lock | done (deliberately never written to disk) |
 | Password strength | ✅ | ◐ `password score <PASSWORD>` takes the password on argv | ◐ local entropy estimate for generated passwords | The CLI scorer is not used because of argv exposure. |
 | Search | ✅ title, username, URL, note… | ◐ list has titles only; details via `item view` | ✅ title + type everywhere; usernames, emails, websites, notes, aliases and passkey sites when “Search item contents” is on (always on in the demo) | done. Real accounts: off by default, because it runs one `item view` per item, one at a time in the background. Hidden/TOTP values are dropped by the parser, so they never reach the index; it lives in memory and is wiped on lock. `--show-secrets` is never used. |

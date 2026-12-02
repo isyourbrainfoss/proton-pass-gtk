@@ -675,13 +675,61 @@ pub fn generated_password(s: &str) -> Result<zeroize::Zeroizing<String>> {
         .ok_or("No password in generator output")
 }
 /// `{"id": "…", "alias": "…"}` from `item alias create --output json`.
+/// Longest alias prefix Proton accepts.
+pub const ALIAS_PREFIX_MAX: usize = 40;
+/// Normalize and check an alias prefix (`[prefix].[suffix]@domain`).
+pub fn alias_prefix(p: &str) -> Result<String> {
+    let p = p.trim().to_lowercase();
+    if p.is_empty() {
+        return Err("An alias prefix is required");
+    }
+    if p.chars().count() > ALIAS_PREFIX_MAX {
+        return Err("Use at most 40 characters in the prefix");
+    }
+    if !p
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+        || p.starts_with(['.', '-', '_'])
+        || p.ends_with('.')
+        || p.contains("..")
+    {
+        return Err("Use only letters, digits, dots, dashes and underscores in the prefix");
+    }
+    Ok(p)
+}
+fn looks_like_email(s: &str) -> bool {
+    s.len() <= 254
+        && !s.chars().any(char::is_whitespace)
+        && s.split_once('@')
+            .is_some_and(|(l, d)| !l.is_empty() && d.contains('.') && !d.ends_with('.'))
+}
+/// Find the alias address and item ID in `item alias create` output.
+/// Lenient: accepts JSON with `alias`/`email`/`alias_email` at the top level
+/// or under `item`, or human output containing one address. The output of a
+/// successful create never contains secrets, only the new address.
 pub fn created_alias(s: &str) -> Result<(String, String)> {
-    let v = json(s)?;
-    let alias = text(&v["alias"]);
-    if alias.is_empty() {
+    if let Ok(v) = serde_json::from_str::<Value>(s.trim()) {
+        for o in [&v, &v["item"], &v["alias"]] {
+            for key in ["alias", "alias_email", "email"] {
+                let a = text(&o[key]);
+                if looks_like_email(&a) {
+                    let id = ["id", "item_id"]
+                        .iter()
+                        .map(|k| text(&o[*k]))
+                        .chain(["id", "item_id"].iter().map(|k| text(&v[*k])))
+                        .find(|i| !i.is_empty())
+                        .unwrap_or_default();
+                    return Ok((id, a));
+                }
+            }
+        }
         return Err("No alias in output");
     }
-    Ok((text(&v["id"]), alias))
+    s.split(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ',' | '<' | '>' | '(' | ')'))
+        .map(|w| w.trim_end_matches(['.', ':', ';']))
+        .find(|w| looks_like_email(w))
+        .map(|a| (String::new(), a.to_owned()))
+        .ok_or("No alias in output")
 }
 
 /// One editable field of an item type.
@@ -814,21 +862,7 @@ impl ItemDraft {
     pub fn validate(&self) -> Result<()> {
         match self.kind.as_str() {
             "alias" => {
-                let p = self.extra.trim();
-                if p.is_empty() {
-                    return Err("An alias prefix is required");
-                }
-                if !p
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
-                    || p.starts_with(['.', '-'])
-                    || p.ends_with('.')
-                {
-                    return Err(
-                        "Use only letters, digits, dots, dashes and underscores in the prefix",
-                    );
-                }
-                return Ok(());
+                return alias_prefix(&self.extra).map(|_| ());
             }
             "sshkey" if !self.extra.is_empty() && !SSH_KEY_TYPES.contains(&self.extra.as_str()) => {
                 return Err("Unsupported SSH key type");
