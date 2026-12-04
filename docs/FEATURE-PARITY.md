@@ -45,7 +45,7 @@ Legend:
 | Implemented now (mock-tested) | Vault list/create/rename/delete, all 8 item types view + create + edit, Hide-my-email alias creation, password generator (random + passphrase) with session history, search across usernames/URLs/notes/aliases, trash view with restore and permanent delete, move item between vaults, vault sharing + member roles + removal, item sharing, invitations accept/decline, passkey metadata, attachment list + download, TOTP (any period), export (unencrypted HTML archive), extra password, privacy lock + auto-lock, preferences incl. generator defaults and search scope |
 | Partial | Editing hidden values on real accounts (argv), SSH key creation (no passphrase), custom items (two fixed fields), alias management (create only), export (no encryption), item members (read + invite; no role change/removal UI for items) |
 | Blocked: no pass-cli API | Item history/restore, Secure Links, Pass Monitor (weak/reused/2FA/dark web), import, attachment upload, alias mailboxes/domains/stats/toggle, emergency access, Sentinel, organization admin, notifications |
-| Later (pass-cli supports it, not built yet) | Folders and subfolders, vault ownership transfer, dynamic custom fields, item-member role changes/removal, type filter chips, “empty trash”, SSH key import |
+| Later (pass-cli supports it, not built yet) | Folder rename/delete/move and moving items into folders, vault ownership transfer, dynamic custom fields, item-member role changes/removal, type filter chips, “empty trash”, SSH key import |
 | Out of scope for a CLI frontend | Browser autofill, OS passkey provider, system-wide autofill on Linux/phone, Proton account settings |
 | Needs a real login to finish | Every real-account write, `item view` JSON for passkeys/attachments, member/invite JSON, export runtime, Flatpak keyring/portal |
 
@@ -61,7 +61,7 @@ Legend:
 | Delete vault | ✅ | ✅ `vault delete --share-id` | ✅ vault menu; you must type the name | mock-done. Irreversible, so it is behind a typed confirmation. |
 | Vault icon/colour | ✅ | ✗ | ✗ | blocked |
 | Transfer vault ownership | ✅ | ✅ `vault transfer <member-share-id>` | ✗ | later (rare; needs a careful confirmation flow) |
-| Folders and subfolders | 💎 (since 2026-10) | ✅ `folder list/create/update/delete/move`, `item move --to-folder-id`, `--folder-id` on create | ✗ (items in folders are listed flat, and search covers them) | **later**: folder tree in the item pane, create/rename/delete, move to folder. The CLI supports it fully. Deferred to keep this PR reviewable. |
+| Folders and subfolders | 💎 (since 2026-10) | ✅ `folder list/create/update/delete/move`, `item move --to-folder-id`, `--folder-id` on create | ◐ Create folder (mock always; real accounts behind `PPG_ENABLE_REAL_EDITS=1`) and a folder list under the current vault in the sidebar. Selecting a folder shows only its items. Nested create is offered. Rename, delete, move and “put this item in a folder” are not built yet. |
 | Default vault | ✅ | ✅ `settings set default-vault` | ◐ remembers the last opened vault locally | done (local) |
 | Pin/favourite items | ✅ | ✗ (`flags` only) | ✗ | blocked |
 
@@ -80,7 +80,7 @@ Legend:
 | Wi-Fi | ✅ | ✅ template (`ssid` required) | ✅ view/create/edit | mock-done |
 | Custom item | ✅ | ✅ template with sections + extra fields | ◐ view any sections; create/edit offers one text and one hidden field | later: dynamic field list |
 | Extra/custom fields on any item | ✅ | ✅ template `extra_fields`, `update --field-type` | ◐ shown and copyable, not editable | later |
-| Hide-my-email alias: create | ✅ (Free: 10, paid: unlimited) | ✅ `item alias create --prefix --output json` | ✅ New → Hide-my-email Alias | mock-done. pass-cli picks the suffix and mailbox. |
+| Hide-my-email alias: create | ✅ (Free: 10, paid: unlimited; the CLI itself needs Pass Plus or higher) | ✅ `item alias create --share-id S --prefix P --output json` (2.7.0 and 2.8.0) | ✅ Create item → Alias, Ctrl+Shift+A, and a button on the empty details page. Enabled on real accounts even without `PPG_ENABLE_REAL_EDITS` (it only adds an item and sends no secret). | mock-done; real output format unverified, parsed leniently. pass-cli picks the suffix, domain and mailbox; there is no option to choose them. |
 | Alias: view address | ✅ | ✅ `alias_email` in `item view` | ✅ | done |
 | Alias: enable/disable, mailboxes, custom domains, catch-all, contacts, send from alias, stats | 💎 (mostly) | ✗ | ✗ | blocked (SimpleLogin/alias API is not in pass-cli) |
 | Move item to another vault | ✅ | ✅ `item move --from-share-id --item-id --to-share-id` | ✅ item menu | mock-done |
@@ -93,7 +93,7 @@ Legend:
 | Attachments: upload/delete | 💎 | ✗ | ✗ | blocked |
 | Passkeys stored in logins | ✅ | ◐ inside `item view` JSON (`passkeys[]`) | ✅ read-only list (site, user, created date); key material is dropped when parsing | done (display). Signing in with them is out of scope (see below). |
 | TOTP / 2FA codes | 💎 | ✅ `item totp`, `totp generate` | ✅ live countdown, any period | done |
-| Password generator | ✅ | ✅ `password generate random|passphrase --output json` (works offline, no session) | ✅ Ctrl+G, main menu, and “Generate” on password fields | done. Random passwords use the kernel CSPRNG inside the app (no subprocess, uniform rejection sampling). Passphrases use pass-cli's official word list; the demo uses a fake list. |
+| Password generator | ✅ | ✅ `password generate random|passphrase --output json` (works offline, no session) | ✅ Ctrl+G, + menu (first entry), key button in the item list header (desktop), “Generate Password” on the empty details page, main menu, and “Generate” on password fields | done. Random passwords use the kernel CSPRNG inside the app (no subprocess, uniform rejection sampling). Passphrases use pass-cli's official word list; the demo uses a fake list. |
 | Generator history | ✅ | ✗ | ◐ last 5, in memory only, masked, wiped on lock | done (deliberately never written to disk) |
 | Password strength | ✅ | ◐ `password score <PASSWORD>` takes the password on argv | ◐ local entropy estimate for generated passwords | The CLI scorer is not used because of argv exposure. |
 | Search | ✅ title, username, URL, note… | ◐ list has titles only; details via `item view` | ✅ title + type everywhere; usernames, emails, websites, notes, aliases and passkey sites when “Search item contents” is on (always on in the demo) | done. Real accounts: off by default, because it runs one `item view` per item, one at a time in the background. Hidden/TOTP values are dropped by the parser, so they never reach the index; it lives in memory and is wiped on lock. `--show-secrets` is never used. |

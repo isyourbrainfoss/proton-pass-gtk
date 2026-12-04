@@ -3,7 +3,8 @@ use crate::{
     commands,
     generator::{self, PassphraseOptions},
     model::{
-        self, Attachment, Detail, Field, Invite, Item, ItemDraft, Kind, LoginDraft, Member, Vault,
+        self, Attachment, Detail, Field, Folder, Invite, Item, ItemDraft, Kind, LoginDraft, Member,
+        Vault,
     },
 };
 use futures_util::lock::Mutex;
@@ -44,6 +45,7 @@ struct MockState {
     vaults: Option<Vec<Vault>>,
     members: HashMap<String, Vec<Member>>,
     invites: Option<Vec<Invite>>,
+    folders: HashMap<String, Vec<Folder>>,
 }
 pub const ERR_SECRET_ARGV: &str = "Changing hidden values is not supported here: pass-cli only accepts new values on the command line. Use another Proton Pass client.";
 fn validate_email(email: &str) -> Result<(), &'static str> {
@@ -76,6 +78,11 @@ pub struct Backend {
     binary: String,
     signed_in: Rc<Cell<bool>>,
     queue: Rc<Mutex<()>>,
+    /// Foreground (user-initiated) calls waiting for the queue. Background
+    /// work such as the search index yields to them.
+    foreground: Rc<Cell<u32>>,
+    /// `PPG_DEBUG_TIMING=1`: log each pass-cli command name and duration.
+    timing: bool,
     mock_needs_extra: bool,
     real_edits: bool,
     state: Rc<RefCell<MockState>>,
@@ -144,6 +151,34 @@ pub fn secret_pipe_launcher(secret: &str) -> Result<gio::SubprocessLauncher, &'s
     );
     Ok(l)
 }
+/// `PPG_DEBUG_TIMING=1` enables timing logs on stderr. They contain only
+/// fixed command names and durations, never IDs, arguments or output.
+pub fn debug_timing() -> bool {
+    std::env::var("PPG_DEBUG_TIMING").as_deref() == Ok("1")
+}
+/// Command name for timing logs: the leading subcommand words only.
+fn command_name(args: &[String]) -> String {
+    args.iter()
+        .take(3)
+        .take_while(|a| !a.starts_with('-'))
+        .filter(|a| a.chars().all(|c| c.is_ascii_lowercase() || c == '-'))
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+/// Decrements the foreground counter even if the waiting future is dropped.
+struct ForegroundTicket(Rc<Cell<u32>>);
+impl ForegroundTicket {
+    fn new(c: &Rc<Cell<u32>>) -> Self {
+        c.set(c.get() + 1);
+        Self(c.clone())
+    }
+}
+impl Drop for ForegroundTicket {
+    fn drop(&mut self) {
+        self.0.set(self.0.get().saturating_sub(1));
+    }
+}
 fn fake_code(field: &Field, now: i64) -> String {
     // Clearly fake: derived from the time step and field name, not a seed.
     let salt: i64 = field.key.bytes().map(i64::from).sum();
@@ -160,6 +195,8 @@ impl Backend {
             binary: binary.into(),
             signed_in: Rc::new(Cell::new(true)),
             queue: Rc::new(Mutex::new(())),
+            foreground: Rc::new(Cell::new(0)),
+            timing: debug_timing(),
             mock_needs_extra: false,
             real_edits: false,
             state: Rc::new(RefCell::new(MockState::default())),
@@ -187,8 +224,49 @@ impl Backend {
         args: Vec<String>,
         stdin: Option<Zeroizing<String>>,
     ) -> Result<Zeroizing<String>, &'static str> {
-        let _guard = self.queue.lock().await;
-        let p = spawn(&self.binary, &args)?;
+        self.run_priority(args, stdin, false).await
+    }
+    /// pass-cli is serialized. Foreground calls jump ahead of background
+    /// ones, so opening an item never waits behind the search index.
+    async fn run_priority(
+        &self,
+        args: Vec<String>,
+        stdin: Option<Zeroizing<String>>,
+        background: bool,
+    ) -> Result<Zeroizing<String>, &'static str> {
+        let _guard = if background {
+            loop {
+                while self.foreground.get() > 0 {
+                    glib::timeout_future(std::time::Duration::from_millis(10)).await;
+                }
+                let g = self.queue.lock().await;
+                if self.foreground.get() == 0 {
+                    break g;
+                }
+            }
+        } else {
+            let _ticket = ForegroundTicket::new(&self.foreground);
+            self.queue.lock().await
+        };
+        let started = std::time::Instant::now();
+        let result = self.run_locked(&args, stdin).await;
+        if self.timing {
+            eprintln!(
+                "ppg-timing: pass-cli {}{}: {} ms{}",
+                command_name(&args),
+                if background { " (background)" } else { "" },
+                started.elapsed().as_millis(),
+                if result.is_ok() { "" } else { " (failed)" }
+            );
+        }
+        result
+    }
+    async fn run_locked(
+        &self,
+        args: &[String],
+        stdin: Option<Zeroizing<String>>,
+    ) -> Result<Zeroizing<String>, &'static str> {
+        let p = spawn(&self.binary, args)?;
         let result = futures_util::future::select(
             Box::pin(p.communicate_utf8_future(stdin.as_ref().map(|s| s.as_str().into()))),
             Box::pin(glib::timeout_future_seconds(45)),
@@ -224,6 +302,9 @@ impl Backend {
     }
     pub async fn vaults(&self) -> Result<Vec<Vault>, &'static str> {
         if self.mock {
+            if !self.signed_in.get() {
+                return Err("Not signed in");
+            }
             let mut st = self.state.borrow_mut();
             if st.vaults.is_none() {
                 st.vaults = Some(model::vaults(include_str!(
@@ -283,6 +364,7 @@ impl Backend {
                 title: title.into(),
                 kind: "login".into(),
                 state: "trashed".into(),
+                folder_id: String::new(),
             };
             let draft = LoginDraft {
                 title: title.into(),
@@ -295,6 +377,31 @@ impl Backend {
                 secrets: HashMap::new(),
             });
         }
+        if let Some(e) = a.iter_mut().find(|e| e.item.id == "itm_02") {
+            e.item.folder_id = "fld_9".into();
+        }
+        Ok(a)
+    }
+    fn mock_folders(share: &str) -> Vec<Folder> {
+        if share == "shr_1111" {
+            vec![Folder {
+                id: "fld_9".into(),
+                name: "Cards".into(),
+                share_id: share.into(),
+                parent_id: String::new(),
+            }]
+        } else {
+            Vec::new()
+        }
+    }
+    fn mock_items(&self, share: &str) -> Result<Vec<Item>, &'static str> {
+        let mut a = self.with_mock(share, |e, _| {
+            e.iter()
+                .filter(|e| e.item.state == "active")
+                .map(|e| e.item.clone())
+                .collect::<Vec<_>>()
+        })?;
+        a.sort_by_key(|i| i.title.to_lowercase());
         Ok(a)
     }
     fn with_mock<T>(
@@ -306,26 +413,121 @@ impl Backend {
         let st = &mut *st;
         if !st.shares.contains_key(share) {
             st.shares.insert(share.into(), Self::seed(share)?);
+            st.folders
+                .entry(share.into())
+                .or_insert_with(|| Self::mock_folders(share));
         }
         Ok(f(st.shares.get_mut(share).unwrap(), &mut st.next_id))
     }
     pub async fn items(&self, share: &str) -> Result<Vec<Item>, &'static str> {
         if self.mock {
-            let mut a = self.with_mock(share, |e, _| {
-                e.iter()
-                    .filter(|e| e.item.state == "active")
-                    .map(|e| e.item.clone())
-                    .collect::<Vec<_>>()
-            })?;
-            a.sort_by_key(|i| i.title.to_lowercase());
-            return Ok(a);
+            return self.mock_items(share);
         }
-        Ok(model::items(&self.run(commands::items(share)).await?)?
+        Ok(self.vault_contents(share).await?.0)
+    }
+    /// Active items and folders of a vault. Folders come from `item list`
+    /// when present, otherwise from a follow-up `folder list`. A failed
+    /// folder list does not fail the item load.
+    pub async fn vault_contents(
+        &self,
+        share: &str,
+    ) -> Result<(Vec<Item>, Vec<Folder>), &'static str> {
+        if self.mock {
+            let items = self.mock_items(share)?;
+            let folders = self
+                .state
+                .borrow()
+                .folders
+                .get(share)
+                .cloned()
+                .unwrap_or_default();
+            return Ok((items, folders));
+        }
+        let out = self.run(commands::items(share)).await?;
+        let (items, folders) = model::items_and_folders(&out)?;
+        let items = items
             .into_iter()
             .filter(|i| i.state == "active" || i.state.is_empty())
-            .collect())
+            .collect();
+        if !folders.is_empty() {
+            return Ok((items, folders));
+        }
+        match self.run(commands::folders(share)).await {
+            Ok(out) => Ok((items, model::folders(&out).unwrap_or_default())),
+            Err(_) => Ok((items, Vec::new())),
+        }
+    }
+    pub async fn folders(&self, share: &str) -> Result<Vec<Folder>, &'static str> {
+        Ok(self.vault_contents(share).await?.1)
+    }
+    /// Create a folder in a vault. Real accounts require
+    /// `PPG_ENABLE_REAL_EDITS=1`. The name is not secret.
+    pub async fn create_folder(
+        &self,
+        share: &str,
+        name: &str,
+        parent_id: Option<&str>,
+    ) -> Result<Folder, &'static str> {
+        let name = validate_name(name)?.to_owned();
+        let parent = parent_id
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+            .map(str::to_owned);
+        if self.mock {
+            self.with_mock(share, |_, _| ())?;
+            let mut st = self.state.borrow_mut();
+            if let Some(p) = &parent {
+                if !st
+                    .folders
+                    .get(share)
+                    .is_some_and(|list| list.iter().any(|f| f.id == *p))
+                {
+                    return Err("That parent folder was not found");
+                }
+            }
+            st.next_id += 1;
+            let folder = Folder {
+                id: format!("fld_demo_{}", st.next_id),
+                name,
+                share_id: share.into(),
+                parent_id: parent.unwrap_or_default(),
+            };
+            st.folders
+                .entry(share.into())
+                .or_default()
+                .push(folder.clone());
+            return Ok(folder);
+        }
+        self.require_edits()?;
+        if let Some(p) = &parent {
+            // IDs are not secret; reject odd values so they cannot be used
+            // to smuggle arguments.
+            if p.starts_with('-') || p.chars().any(|c| c.is_whitespace() || c.is_control()) {
+                return Err("That parent folder was not found");
+            }
+        }
+        let out = self
+            .run(commands::folder_create(share, &name, parent.as_deref()))
+            .await?;
+        let id = out.trim();
+        if id.is_empty() || id.contains(char::is_whitespace) {
+            return Err("pass-cli did not report a folder ID");
+        }
+        Ok(Folder {
+            id: id.to_owned(),
+            name,
+            share_id: share.into(),
+            parent_id: parent.unwrap_or_default(),
+        })
     }
     pub async fn detail(&self, i: &Item) -> Result<Detail, &'static str> {
+        self.detail_priority(i, false).await
+    }
+    /// Like [`Self::detail`], but yields to any user-initiated request.
+    pub async fn detail_background(&self, i: &Item) -> Result<Detail, &'static str> {
+        self.detail_priority(i, true).await
+    }
+    async fn detail_priority(&self, i: &Item, background: bool) -> Result<Detail, &'static str> {
         if self.mock {
             let found = self.with_mock(&i.share_id, |e, _| {
                 e.iter()
@@ -353,7 +555,11 @@ impl Backend {
             d.item = i.clone();
             return Ok(d);
         }
-        model::detail(&self.run(commands::view(&i.share_id, &i.id)).await?)
+        model::detail(
+            &self
+                .run_priority(commands::view(&i.share_id, &i.id), None, background)
+                .await?,
+        )
     }
     pub async fn secret(&self, i: &Item, field: &Field) -> Result<Zeroizing<String>, &'static str> {
         let totp = field.kind == Kind::Totp;
@@ -523,6 +729,45 @@ impl Backend {
             Err(ERR_EDITING_DISABLED)
         }
     }
+    /// Ask Proton for a new hide-my-email alias (`prefix.suffix@domain`).
+    /// Allowed on real accounts even without `PPG_ENABLE_REAL_EDITS`: it only
+    /// adds an item and passes nothing secret. Returns the new item and its
+    /// address; the address is empty if pass-cli succeeded but printed an
+    /// unexpected format (the caller then reloads the list).
+    pub async fn create_alias(
+        &self,
+        share: &str,
+        prefix: &str,
+    ) -> Result<(Item, String), &'static str> {
+        let prefix = model::alias_prefix(prefix)?;
+        if self.mock {
+            let draft = ItemDraft {
+                kind: "alias".into(),
+                extra: prefix,
+                ..Default::default()
+            };
+            let item = self.create_item(share, &draft).await?;
+            let alias = item.title.clone();
+            return Ok((item, alias));
+        }
+        let out = self.run(commands::create_alias(share, &prefix)).await?;
+        let (id, alias) = model::created_alias(&out).unwrap_or_default();
+        Ok((
+            Item {
+                id,
+                share_id: share.into(),
+                title: if alias.is_empty() {
+                    prefix
+                } else {
+                    alias.clone()
+                },
+                kind: "alias".into(),
+                state: "active".into(),
+                folder_id: String::new(),
+            },
+            alias,
+        ))
+    }
     /// Create an item of any supported type. Secrets travel on stdin only.
     pub async fn create_item(&self, share: &str, draft: &ItemDraft) -> Result<Item, &'static str> {
         draft.validate()?;
@@ -541,6 +786,7 @@ impl Backend {
                     title,
                     kind: draft.kind.clone(),
                     state: "active".into(),
+                    folder_id: String::new(),
                 };
                 let mut detail = mock_detail(&item, draft);
                 detail.alias = alias;
@@ -605,6 +851,7 @@ impl Backend {
                     title: alias,
                     kind: "alias".into(),
                     state: "active".into(),
+                    folder_id: String::new(),
                 });
             }
             "sshkey" => {
@@ -636,6 +883,7 @@ impl Backend {
             title,
             kind: draft.kind.clone(),
             state: "active".into(),
+            folder_id: String::new(),
         })
     }
     /// Update an item. Real accounts: only non-secret fields, via argv.

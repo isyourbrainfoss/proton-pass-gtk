@@ -1,0 +1,48 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+/* Create-item menu: Adwaita palette tiles that stay native in light and dark. */
+
+.ppg-create-menu {
+  padding: 6px;
+  min-width: 220px;
+}
+
+.ppg-create-menu list {
+  background: transparent;
+}
+
+.ppg-create-menu row {
+  border-radius: 8px;
+  padding: 4px 6px;
+  min-height: 32px;
+}
+
+.ppg-type-badge {
+  min-width: 28px;
+  min-height: 28px;
+  padding: 0;
+  margin: 0;
+  border-radius: 999px;
+  color: white;
+}
+
+.ppg-type-badge image {
+  color: white;
+  padding: 0;
+  margin: 0;
+}
+
+.ppg-type-login { background-color: @purple_3; }
+.ppg-type-alias { background-color: #1aae9f; }
+.ppg-type-card { background-color: @green_3; }
+.ppg-type-note { background-color: @orange_3; }
+.ppg-type-identity { background-color: @purple_2; }
+.ppg-type-other { background-color: #6b7280; }
+.ppg-type-password { background-color: @red_3; }
+.ppg-type-folder { background-color: @purple_3; }
+.ppg-type-custom { background-color: #6b7280; }
+.ppg-type-wifi { background-color: @blue_3; }
+.ppg-type-sshkey { background-color: @dark_2; }
+
+.ppg-folder-row {
+  /* Indent is set in code from the folder depth. */
+}
